@@ -1,15 +1,11 @@
 # modules/modmanager.py
 """
-Moon-Userbot Module Manager v4.0
+Moon-Userbot Module Manager v5.0
 ================================
-Smart, automatic, aesthetic module installer.
-
-• No special requirements declaration needed
-• Auto-scans imports in the .py file
-• Installs only missing third-party packages
-• Complete uninstall: handlers + DB + data + auto-installed packages
-• MongoDB persistence (survives Render redeploys)
-• Kurigram/Pyrogram compatible
+Fixes:
+ • Robust handler detection (hook + snapshot + dispatcher scan)
+ • Works with Kurigram/Pyrogram versions
+ • Reports exactly how many handlers are ACTUALLY active
 """
 import asyncio
 import ast
@@ -36,9 +32,7 @@ except ImportError:
 
 logger = logging.getLogger("modmanager")
 
-# ═══════════════════════════════════════════════════════════════
-#  CONFIG
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════ CONFIG ═══════════════
 def _env(key, default=None):
     v = os.getenv(key)
     if v:
@@ -60,16 +54,11 @@ if _DB_URL:
         _mongo = pymongo.MongoClient(_DB_URL, serverSelectionTimeoutMS=5000)
         _col = _mongo[_DB_NAME]["custom_modules"]
         _col.create_index("name", unique=True)
-        logger.info("ModuleManager connected to MongoDB")
     except Exception as e:
         logger.warning("MongoDB connect failed: %s", e)
 
-# ═══════════════════════════════════════════════════════════════
-#  STATE & CONSTANTS
-# ═══════════════════════════════════════════════════════════════
 _loaded = {}
 
-# Third-party packages that must NEVER be uninstalled
 CORE_PACKAGES = {
     "pyrofork", "kurigram", "pyrogram", "telethon", "tgcrypto",
     "pymongo", "psutil", "pillow", "dnspython", "environs",
@@ -78,29 +67,13 @@ CORE_PACKAGES = {
     "requests", "httpx", "urllib3", "certifi",
 }
 
-# Mapping: import name -> pip package name (for cases where they differ)
 IMPORT_TO_PIP = {
-    "PIL": "Pillow",
-    "bs4": "beautifulsoup4",
-    "cv2": "opencv-python",
-    "yaml": "PyYAML",
-    "sklearn": "scikit-learn",
-    "dotenv": "python-dotenv",
-    "dateutil": "python-dateutil",
-    "git": "GitPython",
-    "jwt": "PyJWT",
-    "magic": "python-magic",
-    "serial": "pyserial",
-    "lxml": "lxml",
-    "numpy": "numpy",
-    "pandas": "pandas",
-    "telethon": "Telethon",
+    "PIL": "Pillow", "bs4": "beautifulsoup4", "cv2": "opencv-python",
+    "yaml": "PyYAML", "sklearn": "scikit-learn", "dotenv": "python-dotenv",
+    "dateutil": "python-dateutil", "git": "GitPython", "jwt": "PyJWT",
 }
 
-
-# ═══════════════════════════════════════════════════════════════
-#  BEAUTIFUL OUTPUT HELPERS
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════ OUTPUT ═══════════════
 LINE = "━━━━━━━━━━━━━━━━━━━━━━"
 
 def _box(title: str, body: str, icon: str = "📦") -> str:
@@ -116,10 +89,7 @@ def _progress(step: int, total: int, label: str) -> str:
     empty = "○" * (total - step)
     return f"<code>[{filled}{empty}]</code>  <b>{label}</b>  <i>({step}/{total})</i>"
 
-
-# ═══════════════════════════════════════════════════════════════
-#  UTILITIES
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════ UTIL ═══════════════
 def _sanitize(name: str) -> str:
     name = re.sub(r"[^a-zA-Z0-9_]", "_", name.strip()).lower()
     if not name:
@@ -164,8 +134,6 @@ def _pip_install(packages) -> tuple:
             capture_output=True, text=True, timeout=300,
         )
         return r.returncode == 0, (r.stdout + r.stderr)[-800:]
-    except subprocess.TimeoutExpired:
-        return False, "pip install timed out"
     except Exception as e:
         return False, str(e)
 
@@ -178,8 +146,6 @@ def _pip_uninstall(packages) -> tuple:
             capture_output=True, text=True, timeout=180,
         )
         return r.returncode == 0, (r.stdout + r.stderr)[-800:]
-    except subprocess.TimeoutExpired:
-        return False, "pip uninstall timed out"
     except Exception as e:
         return False, str(e)
 
@@ -204,15 +170,8 @@ def _get_other_requirements(exclude_name: str) -> set:
                 reqs.add(_pkg_name(pkg))
     return reqs
 
-
-# ═══════════════════════════════════════════════════════════════
-#  AUTO IMPORT SCANNER
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════ IMPORT SCAN ═══════════════
 def _scan_imports(source: str) -> set:
-    """
-    Scan a .py source and return a set of top-level import names.
-    Uses AST for accuracy; falls back to regex on syntax errors.
-    """
     imports = set()
     try:
         tree = ast.parse(source)
@@ -224,23 +183,17 @@ def _scan_imports(source: str) -> set:
                 if node.module and node.level == 0:
                     imports.add(node.module.split(".")[0])
     except SyntaxError:
-        # Fallback: simple regex scan
         for m in re.finditer(r"^\s*(?:from|import)\s+([a-zA-Z_][\w]*)", source, re.MULTILINE):
             imports.add(m.group(1))
-    except Exception as e:
-        logger.warning("AST parse failed: %s", e)
     return imports
 
 def _is_stdlib(name: str) -> bool:
-    """Check if name is part of Python stdlib."""
     stdlib = getattr(sys, "stdlib_module_names", None)
     if stdlib is not None:
         return name in stdlib
-    # Fallback for older Python
     return name in sys.builtin_module_names
 
 def _is_installed(name: str) -> bool:
-    """Check if a module can be imported (i.e., already installed)."""
     try:
         importlib.util.find_spec(name)
         return True
@@ -248,48 +201,98 @@ def _is_installed(name: str) -> bool:
         return False
 
 def _find_missing_packages(source: str) -> list:
-    """
-    Return a list of pip-installable package names that the source needs
-    but which are not currently installed.
-
-    Excludes:
-      - Python stdlib
-      - Relative imports
-      - Modules already installed
-    """
     imports = _scan_imports(source)
     missing = []
     for name in imports:
         if not name or name.startswith("_"):
             continue
-        if _is_stdlib(name):
+        if _is_stdlib(name) or _is_installed(name):
             continue
-        if _is_installed(name):
-            continue
-        # Translate import name to pip package name if known
         pip_pkg = IMPORT_TO_PIP.get(name, name)
         if pip_pkg not in missing:
             missing.append(pip_pkg)
     return missing
 
+# ═══════════════ HANDLER DETECTION (THE FIX) ═══════════════
+def _capture_during_exec(exec_fn):
+    """
+    Run exec_fn while capturing ALL handler registrations.
+    Combines 3 strategies:
+      A) Hook Client.add_handler at class level
+      B) Snapshot Client.__handlers__ before/after
+      C) Hook running client's dispatcher.add_handler
+    """
+    client = _get_client()
+    captured = []
 
-# ═══════════════════════════════════════════════════════════════
-#  HANDLER REGISTRATION (Kurigram)
-# ═══════════════════════════════════════════════════════════════
-def _snapshot_handlers() -> set:
-    snap = set()
+    # --- Strategy B: snapshot before ---
+    before_snapshot = set()
     if hasattr(Client, "__handlers__"):
-        for group, items in Client.__handlers__.items():
-            for h in items:
-                snap.add((id(h), group))
-    return snap
+        try:
+            for g, items in Client.__handlers__.items():
+                for h in items:
+                    before_snapshot.add((id(h), g))
+        except Exception:
+            pass
 
-def _find_handler(hid: int, group: int):
+    # --- Strategy A: hook Client.add_handler ---
+    original_class_add = Client.add_handler
+
+    def hooked_class_add(self, handler, group=0):
+        captured.append((handler, group))
+        return original_class_add(self, handler, group)
+
+    Client.add_handler = hooked_class_add
+
+    # --- Strategy C: hook dispatcher ---
+    original_disp_add = None
+    try:
+        original_disp_add = client.dispatcher.add_handler
+
+        def hooked_disp_add(handler, group=0):
+            captured.append((handler, group))
+            return original_disp_add(handler, group)
+
+        client.dispatcher.add_handler = hooked_disp_add
+    except Exception:
+        pass
+
+    # --- Run ---
+    try:
+        result = exec_fn()
+    finally:
+        Client.add_handler = original_class_add
+        if original_disp_add:
+            try:
+                client.dispatcher.add_handler = original_disp_add
+            except Exception:
+                pass
+
+    # --- Strategy B: snapshot after ---
     if hasattr(Client, "__handlers__"):
-        for h in Client.__handlers__.get(group, []):
-            if id(h) == hid:
-                return h
-    return None
+        try:
+            for g, items in Client.__handlers__.items():
+                for h in items:
+                    if (id(h), g) not in before_snapshot:
+                        captured.append((h, g))
+        except Exception:
+            pass
+
+    # --- Dedupe ---
+    seen = set()
+    unique = []
+    for h, g in captured:
+        key = (id(h), g)
+        if key not in seen:
+            seen.add(key)
+            unique.append((h, g))
+
+    logger.info(
+        "Handler capture: total=%d unique=%d",
+        len(captured), len(unique)
+    )
+    return result, unique
+
 
 def _exec_source(name: str, source: str):
     mod_name = f"custom_mod_{name}_{int(datetime.now().timestamp())}"
@@ -305,6 +308,7 @@ def _exec_source(name: str, source: str):
         raise
     return module
 
+
 def _merge_help(module) -> set:
     keys = set()
     h = getattr(module, "modules_help", None)
@@ -314,27 +318,30 @@ def _merge_help(module) -> set:
             keys.add(k)
     return keys
 
-async def _load_module(name: str, source: str):
-    client = _get_client()
-    before = _snapshot_handlers()
-    module = _exec_source(name, source)
-    help_keys = _merge_help(module)
-    after = _snapshot_handlers()
-    new_handlers = after - before
 
+async def _load_module(name: str, source: str):
+    """Load module + capture + register handlers."""
+    client = _get_client()
+
+    def do_exec():
+        module = _exec_source(name, source)
+        help_keys = _merge_help(module)
+        return module, help_keys
+
+    (module, help_keys), handlers = _capture_during_exec(do_exec)
+
+    # Register captured handlers on running client
     registered = []
-    for hid, group in new_handlers:
-        handler = _find_handler(hid, group)
-        if handler is None:
-            continue
+    for handler, group in handlers:
         try:
             client.add_handler(handler, group)
             registered.append((handler, group))
         except Exception as e:
-            logger.warning("add_handler %s: %s", name, e)
+            logger.warning("register %s: %s", name, e)
 
     _loaded[name] = {"handlers": registered, "help_keys": help_keys}
     return module, registered
+
 
 def _unload_module(name: str) -> bool:
     entry = _loaded.pop(name, None)
@@ -350,14 +357,14 @@ def _unload_module(name: str) -> bool:
         modules_help.pop(k, None)
     return True
 
+
 def _delete_module_data(name: str) -> list:
     deleted = []
-    candidates = [
+    for path in [
         f"data/{name}", f"data/{name}.db", f"data/{name}.sqlite3",
         f"data/{name}.json", f"data/{name}.txt",
         f"{name}.db", f"{name}.sqlite3", f"{name}.session",
-    ]
-    for path in candidates:
+    ]:
         if not os.path.exists(path):
             continue
         try:
@@ -371,9 +378,7 @@ def _delete_module_data(name: str) -> list:
     return deleted
 
 
-# ═══════════════════════════════════════════════════════════════
-#  COMMANDS
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════ COMMANDS ═══════════════
 @Client.on_message(filters.command("install", prefix) & filters.me)
 async def install_cmd(client: Client, message: Message):
     reply = message.reply_to_message
@@ -388,7 +393,6 @@ async def install_cmd(client: Client, message: Message):
             _line("❌", "File must end with <code>.py</code>"), "🚫"))
         return
 
-    # STEP 1 — Download
     await message.edit(_progress(1, 5, "Downloading file"))
     try:
         bio = await reply.download(in_memory=True)
@@ -403,12 +407,10 @@ async def install_cmd(client: Client, message: Message):
             _line("❌", "File is empty"), "🚫"))
         return
 
-    # STEP 2 — Auto-scan imports
     await message.edit(_progress(2, 5, "Scanning imports"))
     missing = _find_missing_packages(source)
     name = _unique_name(fname[:-3])
 
-    # STEP 3 — Install missing packages
     installed_pkgs = []
     if missing:
         await message.edit(_progress(3, 5, f"Installing {len(missing)} missing package(s)"))
@@ -423,7 +425,6 @@ async def install_cmd(client: Client, message: Message):
         await message.edit(_progress(3, 5, "No new packages needed"))
         pip_status = _line("✅", "All imports already available")
 
-    # STEP 4 — Save to DB
     if _col is None:
         await message.edit(_box("Install — Failed",
             _line("❌", "MongoDB not configured", "DATABASE_URL missing"), "🚫"))
@@ -432,9 +433,7 @@ async def install_cmd(client: Client, message: Message):
     await message.edit(_progress(4, 5, "Saving to database"))
     try:
         _col.insert_one({
-            "name": name,
-            "source": source,
-            "file_name": fname,
+            "name": name, "source": source, "file_name": fname,
             "installed_packages": installed_pkgs,
             "installed_at": datetime.utcnow(),
         })
@@ -443,16 +442,22 @@ async def install_cmd(client: Client, message: Message):
             _line("❌", "DB save error", str(e)[:80]), "🚫"))
         return
 
-    # STEP 5 — Load module
     await message.edit(_progress(5, 5, "Loading module into bot"))
     try:
         _, handlers = await _load_module(name, source)
+        active = len(handlers) > 0
         body = "\n".join([
             _line("📄", "Module", name),
             _line("⚙️", "Handlers registered", str(len(handlers))),
+            _line("🟢" if active else "🔴", "Status",
+                  "ACTIVE" if active else "SAVED BUT NOT ACTIVE"),
             pip_status,
         ])
-        await message.edit(_box("Installed Successfully", body, "🎉"))
+        await message.edit(_box(
+            "Installed Successfully" if active else "Installed (Warning)",
+            body,
+            "🎉" if active else "⚠️",
+        ))
     except Exception as e:
         body = "\n".join([
             _line("📄", "Module", name),
@@ -468,7 +473,6 @@ async def uninstall_cmd(client: Client, message: Message):
         await message.edit(_box("Uninstall — Usage",
             _line("❌", "Syntax", ".uninstall <name>"), "🗑"))
         return
-
     if _col is None:
         await message.edit(_box("Uninstall — Failed",
             _line("❌", "MongoDB not configured"), "🚫"))
@@ -481,13 +485,10 @@ async def uninstall_cmd(client: Client, message: Message):
             _line("❌", "Module", name), "🚫"))
         return
 
-    # Compute packages to remove (auto-installed ones only)
     auto_pkgs = doc.get("installed_packages") or []
     base = _get_base_requirements()
     other = _get_other_requirements(name)
-
-    to_remove = []
-    skipped = []
+    to_remove, skipped = [], []
     for pkg in auto_pkgs:
         p = _pkg_name(pkg)
         if p in base or p in other:
@@ -495,11 +496,9 @@ async def uninstall_cmd(client: Client, message: Message):
         else:
             to_remove.append(p)
 
-    # STEP 1 — Unload handlers
     await message.edit(_progress(1, 5, "Removing handlers"))
     was_loaded = _unload_module(name)
 
-    # STEP 2 — Uninstall auto-installed packages
     if to_remove:
         await message.edit(_progress(2, 5, f"Removing {len(to_remove)} package(s)"))
         ok, out = await asyncio.to_thread(_pip_uninstall, to_remove)
@@ -509,11 +508,9 @@ async def uninstall_cmd(client: Client, message: Message):
     else:
         pip_status = _line("⚪", "No auto-installed packages to remove")
 
-    # STEP 3 — Delete DB entry
     await message.edit(_progress(3, 5, "Removing from database"))
     _col.delete_one({"name": name})
 
-    # STEP 4 — Delete data files
     await message.edit(_progress(4, 5, "Cleaning module data"))
     deleted = _delete_module_data(name)
     if deleted:
@@ -522,19 +519,16 @@ async def uninstall_cmd(client: Client, message: Message):
     else:
         data_status = _line("⚪", "No data files found")
 
-    # STEP 5 — Final summary
     await message.edit(_progress(5, 5, "Finalizing"))
     body_lines = [
         _line("📄", "Module", name),
         _line("⚙️", "Handlers", "removed" if was_loaded else "was not loaded"),
         _line("🗄️", "Database", "deleted"),
-        pip_status,
-        data_status,
+        pip_status, data_status,
     ]
     if skipped:
         body_lines.append(_line("🛡️", "Protected (in use elsewhere)",
                                 ", ".join(skipped)[:70]))
-
     await message.edit(_box("Uninstalled Successfully", "\n".join(body_lines), "🗑️"))
 
 
@@ -544,7 +538,6 @@ async def load_cmd(client: Client, message: Message):
         await message.edit(_box("Load — Usage",
             _line("❌", "Syntax", ".load <name>"), "📂"))
         return
-
     name = _sanitize(message.command[1])
     if name in _loaded:
         await message.edit(_box("Load — Already Loaded",
@@ -554,7 +547,6 @@ async def load_cmd(client: Client, message: Message):
         await message.edit(_box("Load — Failed",
             _line("❌", "MongoDB not configured"), "🚫"))
         return
-
     doc = _col.find_one({"name": name})
     if not doc:
         await message.edit(_box("Load — Not Found",
@@ -563,15 +555,21 @@ async def load_cmd(client: Client, message: Message):
 
     await message.edit(_progress(1, 2, "Fetching from database"))
     await asyncio.sleep(0.3)
-
     await message.edit(_progress(2, 2, "Loading module"))
     try:
         _, handlers = await _load_module(name, doc["source"])
+        active = len(handlers) > 0
         body = "\n".join([
             _line("📄", "Module", name),
             _line("⚙️", "Handlers", str(len(handlers))),
+            _line("🟢" if active else "🔴", "Status",
+                  "ACTIVE" if active else "NO HANDLERS FOUND"),
         ])
-        await message.edit(_box("Loaded Successfully", body, "✅"))
+        await message.edit(_box(
+            "Loaded Successfully" if active else "Loaded (Warning)",
+            body,
+            "✅" if active else "⚠️",
+        ))
     except Exception as e:
         await message.edit(_box("Load — Failed",
             _line("❌", "Error", str(e)[:80]), "🚫"))
@@ -583,7 +581,6 @@ async def unload_cmd(client: Client, message: Message):
         await message.edit(_box("Unload — Usage",
             _line("❌", "Syntax", ".unload <name>"), "📤"))
         return
-
     name = _sanitize(message.command[1])
     ok = _unload_module(name)
     if ok:
@@ -604,13 +601,11 @@ async def modlist_cmd(client: Client, message: Message):
         await message.edit(_box("Modlist — Failed",
             _line("❌", "MongoDB not configured"), "🚫"))
         return
-
     docs = list(_col.find({}, {"name": 1, "installed_packages": 1}))
     if not docs:
         await message.edit(_box("Modlist",
             _line("📭", "No custom modules installed"), "📋"))
         return
-
     lines = []
     for d in docs:
         n = d["name"]
@@ -618,7 +613,6 @@ async def modlist_cmd(client: Client, message: Message):
         pkgs = len(d.get("installed_packages") or [])
         badge = f" · 📦 {pkgs}" if pkgs else ""
         lines.append(f"{icon}  <code>{n}</code>{badge}")
-
     await message.edit(_box(f"Custom Modules ({len(docs)})", "\n".join(lines), "📋"))
 
 
@@ -628,19 +622,16 @@ async def modinfo_cmd(client: Client, message: Message):
         await message.edit(_box("Modinfo — Usage",
             _line("❌", "Syntax", ".modinfo <name>"), "ℹ️"))
         return
-
     name = _sanitize(message.command[1])
     if _col is None:
         await message.edit(_box("Modinfo — Failed",
             _line("❌", "MongoDB not configured"), "🚫"))
         return
-
     doc = _col.find_one({"name": name})
     if not doc:
         await message.edit(_box("Modinfo — Not Found",
             _line("❌", "Module", name), "🚫"))
         return
-
     pkgs = doc.get("installed_packages") or []
     loaded = name in _loaded
     handlers_count = len(_loaded[name]["handlers"]) if loaded else 0
@@ -659,13 +650,47 @@ async def modinfo_cmd(client: Client, message: Message):
         body_lines.append(f"      <code>{', '.join(pkgs)[:100]}</code>")
     else:
         body_lines.append(_line("📦", "Auto-installed packages", "none"))
-
     installed = doc.get("installed_at")
     if installed:
         body_lines.append(_line("🕒", "Installed",
                                 installed.strftime("%Y-%m-%d %H:%M")))
-
     await message.edit(_box("Module Info", "\n".join(body_lines), "ℹ️"))
+
+
+@Client.on_message(filters.command("moddiag", prefix) & filters.me)
+async def moddiag_cmd(client: Client, message: Message):
+    """Diagnostic: check if module's handlers are truly active."""
+    if len(message.command) < 2:
+        await message.edit(_box("Moddiag — Usage",
+            _line("❌", "Syntax", ".moddiag <name>"), "🔍"))
+        return
+    name = _sanitize(message.command[1])
+    if name not in _loaded:
+        await message.edit(_box("Diagnostic",
+            _line("❌", "Module not loaded", name), "🔍"))
+        return
+
+    entry = _loaded[name]
+    handlers = entry["handlers"]
+    dispatcher_groups = client.dispatcher.groups
+    in_disp = 0
+    for h, g in handlers:
+        try:
+            if g in dispatcher_groups and h in dispatcher_groups[g]:
+                in_disp += 1
+        except Exception:
+            pass
+
+    active = in_disp > 0
+    body = "\n".join([
+        _line("📄", "Module", name),
+        _line("⚙️", "Registered handlers", str(len(handlers))),
+        _line("✅", "In dispatcher", str(in_disp)),
+        _line("🟢" if active else "🔴", "Status",
+              "ACTIVE" if active else "NOT ACTIVE"),
+        _line("💡", "Test with", f"{prefix}testhello"),
+    ])
+    await message.edit(_box("Diagnostic", body, "🔍"))
 
 
 @Client.on_message(filters.command("reinstall", prefix) & filters.me)
@@ -674,25 +699,21 @@ async def reinstall_cmd(client: Client, message: Message):
         await message.edit(_box("Reinstall — Usage",
             _line("❌", "Syntax", ".reinstall <name> (reply to new .py)"), "♻️"))
         return
-
     reply = message.reply_to_message
     if not reply or not reply.document:
         await message.edit(_box("Reinstall — Failed",
             _line("❌", "Reply to the new <code>.py</code> file"), "🚫"))
         return
-
     fname = (reply.document.file_name or "").lower()
     if not fname.endswith(".py"):
         await message.edit(_box("Reinstall — Failed",
             _line("❌", "File must end with <code>.py</code>"), "🚫"))
         return
-
     name = _sanitize(message.command[1])
     if _col is None:
         await message.edit(_box("Reinstall — Failed",
             _line("❌", "MongoDB not configured"), "🚫"))
         return
-
     old_doc = _col.find_one({"name": name})
     if not old_doc:
         await message.edit(_box("Reinstall — Not Found",
@@ -711,10 +732,8 @@ async def reinstall_cmd(client: Client, message: Message):
     await message.edit(_progress(2, 4, "Unloading old version"))
     _unload_module(name)
 
-    # Auto-detect missing imports
     missing = _find_missing_packages(source)
     all_pkgs = set(old_doc.get("installed_packages") or []) | set(missing)
-
     pip_line = _line("⚪", "No new packages needed")
     if missing:
         await message.edit(_progress(3, 4, f"Installing {len(missing)} package(s)"))
@@ -723,24 +742,24 @@ async def reinstall_cmd(client: Client, message: Message):
             f"Installed {len(missing)} new package(s)",
             ", ".join(missing)[:70])
 
-    _col.update_one(
-        {"name": name},
-        {"$set": {
-            "source": source,
-            "installed_packages": list(all_pkgs),
-            "installed_at": datetime.utcnow(),
-        }},
-    )
+    _col.update_one({"name": name},
+        {"$set": {"source": source, "installed_packages": list(all_pkgs),
+                  "installed_at": datetime.utcnow()}})
 
     await message.edit(_progress(4, 4, "Loading new version"))
     try:
         _, handlers = await _load_module(name, source)
+        active = len(handlers) > 0
         body = "\n".join([
             _line("📄", "Module", name),
             _line("⚙️", "Handlers", str(len(handlers))),
+            _line("🟢" if active else "🔴", "Status",
+                  "ACTIVE" if active else "NOT ACTIVE"),
             pip_line,
         ])
-        await message.edit(_box("Reinstalled Successfully", body, "♻️"))
+        await message.edit(_box(
+            "Reinstalled Successfully" if active else "Reinstalled (Warning)",
+            body, "♻️" if active else "⚠️"))
     except Exception as e:
         await message.edit(_box("Reinstall — Load Failed",
             _line("❌", "Error", str(e)[:80]), "🚫"))
@@ -752,7 +771,6 @@ async def cleanmoddata_cmd(client: Client, message: Message):
         await message.edit(_box("CleanModData — Usage",
             _line("❌", "Syntax", ".cleanmoddata <name>"), "🧹"))
         return
-
     name = _sanitize(message.command[1])
     deleted = _delete_module_data(name)
     if deleted:
@@ -768,13 +786,10 @@ async def cleanmoddata_cmd(client: Client, message: Message):
             _line("📭", "No data files found for", name), "📋"))
 
 
-# ═══════════════════════════════════════════════════════════════
-#  STARTUP LOADER
-# ═══════════════════════════════════════════════════════════════
+# ═══════════════ STARTUP LOADER ═══════════════
 async def _startup_load():
     await asyncio.sleep(6)
     if _col is None:
-        logger.warning("No MongoDB; skipping auto-load")
         return
     docs = list(_col.find({}))
     for d in docs:
@@ -782,7 +797,6 @@ async def _startup_load():
         s = d.get("source")
         if not n or not s or n in _loaded:
             continue
-        # Auto-install missing imports if any
         try:
             missing = _find_missing_packages(s)
             if missing:
@@ -802,9 +816,6 @@ except RuntimeError:
     pass
 
 
-# ═══════════════════════════════════════════════════════════════
-#  HELP
-# ═══════════════════════════════════════════════════════════════
 modules_help["modmanager"] = {
     "install": "reply to .py file to install (auto-detects imports)",
     "uninstall <name>": "full removal (handlers + DB + data + pip)",
@@ -812,8 +823,9 @@ modules_help["modmanager"] = {
     "unload <name>": "unload but keep in database",
     "modlist": "list all custom modules",
     "modinfo <name>": "show module details",
+    "moddiag <name>": "diagnose if module is truly active",
     "reinstall <name>": "reply to new .py to update module",
     "cleanmoddata <name>": "delete module data files only",
 }
 
-logger.info("ModuleManager v4.0 loaded")
+logger.info("ModuleManager v5.0 loaded")
