@@ -1,11 +1,14 @@
 # modules/modmanager.py
 """
-Moon-Userbot Module Manager v5.0
+Moon-Userbot Module Manager v6.0
 ================================
-Fixes:
- • Robust handler detection (hook + snapshot + dispatcher scan)
- • Works with Kurigram/Pyrogram versions
- • Reports exactly how many handlers are ACTUALLY active
+FIXES:
+ • Handler detection now scans module namespace for .handlers attribute
+   (correct way for Pyrogram/Kurigram decorator pattern)
+ • HTML escape for <name> in usage messages
+ • Better diagnostics
+
+STYLE: unchanged (boxes + progress + emojis)
 """
 import asyncio
 import ast
@@ -213,85 +216,79 @@ def _find_missing_packages(source: str) -> list:
             missing.append(pip_pkg)
     return missing
 
-# ═══════════════ HANDLER DETECTION (THE FIX) ═══════════════
-def _capture_during_exec(exec_fn):
+# ═══════════════ THE FIX: HANDLER COLLECTION ═══════════════
+def _collect_handlers_from_module(module) -> list:
     """
-    Run exec_fn while capturing ALL handler registrations.
-    Combines 3 strategies:
-      A) Hook Client.add_handler at class level
-      B) Snapshot Client.__handlers__ before/after
-      C) Hook running client's dispatcher.add_handler
+    Scan a module's namespace for handler-bearing objects.
+
+    Pyrogram/Kurigram's @Client.on_message decorator attaches:
+      func.handlers = [MessageHandler(...), ...]
+      func.groups   = [0, ...]
+
+    The decorator does NOT register on Client. So we must scan the
+    module namespace and register manually.
     """
-    client = _get_client()
-    captured = []
-
-    # --- Strategy B: snapshot before ---
-    before_snapshot = set()
-    if hasattr(Client, "__handlers__"):
-        try:
-            for g, items in Client.__handlers__.items():
-                for h in items:
-                    before_snapshot.add((id(h), g))
-        except Exception:
-            pass
-
-    # --- Strategy A: hook Client.add_handler ---
-    original_class_add = Client.add_handler
-
-    def hooked_class_add(self, handler, group=0):
-        captured.append((handler, group))
-        return original_class_add(self, handler, group)
-
-    Client.add_handler = hooked_class_add
-
-    # --- Strategy C: hook dispatcher ---
-    original_disp_add = None
     try:
-        original_disp_add = client.dispatcher.add_handler
+        from pyrogram.handlers import MessageHandler
+    except ImportError:
+        MessageHandler = None
 
-        def hooked_disp_add(handler, group=0):
-            captured.append((handler, group))
-            return original_disp_add(handler, group)
-
-        client.dispatcher.add_handler = hooked_disp_add
-    except Exception:
-        pass
-
-    # --- Run ---
-    try:
-        result = exec_fn()
-    finally:
-        Client.add_handler = original_class_add
-        if original_disp_add:
-            try:
-                client.dispatcher.add_handler = original_disp_add
-            except Exception:
-                pass
-
-    # --- Strategy B: snapshot after ---
-    if hasattr(Client, "__handlers__"):
-        try:
-            for g, items in Client.__handlers__.items():
-                for h in items:
-                    if (id(h), g) not in before_snapshot:
-                        captured.append((h, g))
-        except Exception:
-            pass
-
-    # --- Dedupe ---
+    found = []
     seen = set()
-    unique = []
-    for h, g in captured:
+
+    def try_add(h, g):
+        if h is None:
+            return
+        # Unwrap tuple (handler, group)
+        if isinstance(h, tuple) and len(h) == 2:
+            h, g = h
         key = (id(h), g)
         if key not in seen:
             seen.add(key)
-            unique.append((h, g))
+            found.append((h, g))
 
-    logger.info(
-        "Handler capture: total=%d unique=%d",
-        len(captured), len(unique)
-    )
-    return result, unique
+    for attr_name in dir(module):
+        if attr_name.startswith("__"):
+            continue
+        try:
+            obj = getattr(module, attr_name)
+        except Exception:
+            continue
+
+        # Case 1: object with .handlers attribute (decorated function)
+        try:
+            hs = getattr(obj, "handlers", None)
+        except Exception:
+            hs = None
+
+        if hs is not None:
+            try:
+                gs = getattr(obj, "groups", None)
+            except Exception:
+                gs = None
+
+            if isinstance(hs, (list, tuple)):
+                for i, h in enumerate(hs):
+                    g = 0
+                    if isinstance(gs, (list, tuple)) and i < len(gs):
+                        g = gs[i]
+                    elif isinstance(gs, int):
+                        g = gs
+                    try_add(h, g)
+            else:
+                g = 0
+                if isinstance(gs, int):
+                    g = gs
+                elif isinstance(gs, (list, tuple)) and gs:
+                    g = gs[0]
+                try_add(hs, g)
+
+        # Case 2: MessageHandler instance directly at module level
+        if MessageHandler and isinstance(obj, MessageHandler):
+            try_add(obj, 0)
+
+    logger.info("Namespace scan: found %d handlers", len(found))
+    return found
 
 
 def _exec_source(name: str, source: str):
@@ -320,17 +317,11 @@ def _merge_help(module) -> set:
 
 
 async def _load_module(name: str, source: str):
-    """Load module + capture + register handlers."""
     client = _get_client()
+    module = _exec_source(name, source)
+    help_keys = _merge_help(module)
+    handlers = _collect_handlers_from_module(module)
 
-    def do_exec():
-        module = _exec_source(name, source)
-        help_keys = _merge_help(module)
-        return module, help_keys
-
-    (module, help_keys), handlers = _capture_during_exec(do_exec)
-
-    # Register captured handlers on running client
     registered = []
     for handler, group in handlers:
         try:
@@ -340,6 +331,7 @@ async def _load_module(name: str, source: str):
             logger.warning("register %s: %s", name, e)
 
     _loaded[name] = {"handlers": registered, "help_keys": help_keys}
+    logger.info("Module %s loaded: %d handlers registered", name, len(registered))
     return module, registered
 
 
@@ -376,7 +368,6 @@ def _delete_module_data(name: str) -> list:
         except Exception as e:
             logger.warning("delete %s: %s", path, e)
     return deleted
-
 
 # ═══════════════ COMMANDS ═══════════════
 @Client.on_message(filters.command("install", prefix) & filters.me)
@@ -455,9 +446,7 @@ async def install_cmd(client: Client, message: Message):
         ])
         await message.edit(_box(
             "Installed Successfully" if active else "Installed (Warning)",
-            body,
-            "🎉" if active else "⚠️",
-        ))
+            body, "🎉" if active else "⚠️"))
     except Exception as e:
         body = "\n".join([
             _line("📄", "Module", name),
@@ -471,7 +460,7 @@ async def install_cmd(client: Client, message: Message):
 async def uninstall_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         await message.edit(_box("Uninstall — Usage",
-            _line("❌", "Syntax", ".uninstall <name>"), "🗑"))
+            _line("❌", "Syntax", ".uninstall &lt;name&gt;"), "🗑"))
         return
     if _col is None:
         await message.edit(_box("Uninstall — Failed",
@@ -536,7 +525,7 @@ async def uninstall_cmd(client: Client, message: Message):
 async def load_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         await message.edit(_box("Load — Usage",
-            _line("❌", "Syntax", ".load <name>"), "📂"))
+            _line("❌", "Syntax", ".load &lt;name&gt;"), "📂"))
         return
     name = _sanitize(message.command[1])
     if name in _loaded:
@@ -567,9 +556,7 @@ async def load_cmd(client: Client, message: Message):
         ])
         await message.edit(_box(
             "Loaded Successfully" if active else "Loaded (Warning)",
-            body,
-            "✅" if active else "⚠️",
-        ))
+            body, "✅" if active else "⚠️"))
     except Exception as e:
         await message.edit(_box("Load — Failed",
             _line("❌", "Error", str(e)[:80]), "🚫"))
@@ -579,7 +566,7 @@ async def load_cmd(client: Client, message: Message):
 async def unload_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         await message.edit(_box("Unload — Usage",
-            _line("❌", "Syntax", ".unload <name>"), "📤"))
+            _line("❌", "Syntax", ".unload &lt;name&gt;"), "📤"))
         return
     name = _sanitize(message.command[1])
     ok = _unload_module(name)
@@ -620,7 +607,7 @@ async def modlist_cmd(client: Client, message: Message):
 async def modinfo_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         await message.edit(_box("Modinfo — Usage",
-            _line("❌", "Syntax", ".modinfo <name>"), "ℹ️"))
+            _line("❌", "Syntax", ".modinfo &lt;name&gt;"), "ℹ️"))
         return
     name = _sanitize(message.command[1])
     if _col is None:
@@ -659,10 +646,9 @@ async def modinfo_cmd(client: Client, message: Message):
 
 @Client.on_message(filters.command("moddiag", prefix) & filters.me)
 async def moddiag_cmd(client: Client, message: Message):
-    """Diagnostic: check if module's handlers are truly active."""
     if len(message.command) < 2:
         await message.edit(_box("Moddiag — Usage",
-            _line("❌", "Syntax", ".moddiag <name>"), "🔍"))
+            _line("❌", "Syntax", ".moddiag &lt;name&gt;"), "🔍"))
         return
     name = _sanitize(message.command[1])
     if name not in _loaded:
@@ -688,7 +674,6 @@ async def moddiag_cmd(client: Client, message: Message):
         _line("✅", "In dispatcher", str(in_disp)),
         _line("🟢" if active else "🔴", "Status",
               "ACTIVE" if active else "NOT ACTIVE"),
-        _line("💡", "Test with", f"{prefix}testhello"),
     ])
     await message.edit(_box("Diagnostic", body, "🔍"))
 
@@ -697,7 +682,7 @@ async def moddiag_cmd(client: Client, message: Message):
 async def reinstall_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         await message.edit(_box("Reinstall — Usage",
-            _line("❌", "Syntax", ".reinstall <name> (reply to new .py)"), "♻️"))
+            _line("❌", "Syntax", ".reinstall &lt;name&gt;"), "♻️"))
         return
     reply = message.reply_to_message
     if not reply or not reply.document:
@@ -769,7 +754,7 @@ async def reinstall_cmd(client: Client, message: Message):
 async def cleanmoddata_cmd(client: Client, message: Message):
     if len(message.command) < 2:
         await message.edit(_box("CleanModData — Usage",
-            _line("❌", "Syntax", ".cleanmoddata <name>"), "🧹"))
+            _line("❌", "Syntax", ".cleanmoddata &lt;name&gt;"), "🧹"))
         return
     name = _sanitize(message.command[1])
     deleted = _delete_module_data(name)
@@ -784,7 +769,6 @@ async def cleanmoddata_cmd(client: Client, message: Message):
     else:
         await message.edit(_box("CleanModData",
             _line("📭", "No data files found for", name), "📋"))
-
 
 # ═══════════════ STARTUP LOADER ═══════════════
 async def _startup_load():
@@ -828,4 +812,4 @@ modules_help["modmanager"] = {
     "cleanmoddata <name>": "delete module data files only",
 }
 
-logger.info("ModuleManager v5.0 loaded")
+logger.info("ModuleManager v6.0 loaded")
