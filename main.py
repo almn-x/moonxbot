@@ -63,10 +63,10 @@ common_params = {
     "api_hash": config.api_hash,
     "hide_password": True,
     "workdir": SCRIPT_PATH,
-    "app_version": userbot_version,
-    "device_model": f"Moon-Userbot @ {gitrepo.head().decode('utf-8')[:7]}",
-    "system_version": platform.version() + " " + platform.machine(),
-    "sleep_threshold": 30,
+    "app_version": 13.5.1,
+    "device_model": f"iPhone 14",
+    "system_version": iOS 26.4.1,
+    "sleep_threshold": 120,
     "test_mode": config.test_server,
     "parse_mode": ParseMode.HTML,
 }
@@ -107,6 +107,10 @@ if config.session_string:
     # common_params["in_memory"] = True
 
 app = Client("my_account", **common_params)
+
+# ─── Global Patch (human-like delay + FloodWait) ───
+from utils.global_patch import apply_patch
+apply_patch()
 
 
 async def load_missing_modules():
