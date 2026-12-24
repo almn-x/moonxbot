@@ -10,3 +10,5 @@ dulwich==1.2.20
 aiohttp
 aiofiles
 bottle
+Flask
+setuptools==7.0
